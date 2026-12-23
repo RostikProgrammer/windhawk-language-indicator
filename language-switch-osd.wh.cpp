@@ -1,15 +1,25 @@
 // ==WindhawkMod==
 // @id              language-switch-osd
 // @name            Language Switch OSD
-// @description     Shows a frosted-glass OSD badge (УКР / ENG) with smooth animation on keyboard layout change, Caps Lock toggle, and text input focus.
-// @version         1.2
+// @description     Shows a frosted-glass OSD badge (УКР / ENG) with Dark/Light theme & smooth animation on layout change, Caps Lock, and text focus.
+// @version         1.3
 // @author          RostikProgrammer
 // @include         explorer.exe
-// @compilerOptions -lgdi32 -lgdiplus -luser32 -lole32 -loleaut32 -luiautomationcore -luuid
+// @compilerOptions -lgdi32 -lgdiplus -luser32 -lole32 -loleaut32 -luiautomationcore -luuid -ladvapi32
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
 /*
+- theme: system
+  $name: Theme
+  $description: Color theme of the popup badge (System automatically follows Windows Dark/Light mode).
+  $options:
+  - system: System (follow Windows theme)
+  - dark: Dark
+  - light: Light
+- glassOpacity: 24
+  $name: Glass tint opacity (%)
+  $description: Opacity of the frosted glass tint (0-95, lower = more transparent background).
 - durationMs: 700
   $name: Display duration (ms)
   $description: How long the popup stays on screen (including smooth fade animation).
@@ -41,7 +51,15 @@
 #include <thread>
 #include <vector>
 
+enum class ThemeMode : int {
+    System = 0,
+    Light = 1,
+    Dark = 2
+};
+
 struct {
+    std::atomic<int> themeMode{static_cast<int>(ThemeMode::System)};
+    std::atomic<int> glassOpacity{24};
     std::atomic<int> durationMs{700};
     std::atomic<int> fontSize{28};
     std::atomic<int> offsetY{120};
@@ -78,6 +96,7 @@ constexpr UINT_PTR kTimerIdHide = 1;
 constexpr UINT_PTR kTimerIdPoll = 2;
 constexpr UINT_PTR kTimerIdFocusDebounce = 3;
 constexpr UINT_PTR kTimerIdAnim = 4;
+constexpr UINT kMsgPreviewOsd = WM_APP + 1;
 
 // Fast, snappy animation timings
 constexpr DWORD kAnimInMs = 110;
@@ -85,16 +104,10 @@ constexpr DWORD kAnimOutMs = 120;
 constexpr float kSlideInPx = 10.0f;
 constexpr float kSlideOutPx = 6.0f;
 
-// Visual style matching:
-// background: rgba(255, 255, 255, 0.50);
-// backdrop-filter: blur(30px) saturate(261%);
-// border-radius: 38px;
-// box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
-constexpr float kGlassWhiteAlpha = 0.50f;
+// Frosted liquid-glass geometry & backdrop parameters
 constexpr float kBackdropSaturation = 2.61f;
 constexpr float kBorderRadiusMax = 38.0f;
 constexpr float kShadowOffsetY = 8.0f;
-constexpr float kShadowOpacity = 0.25f;
 
 constexpr int kShadowPadL = 40;
 constexpr int kShadowPadR = 40;
@@ -193,6 +206,20 @@ inline int ClampI(int v, int lo, int hi) {
 }
 
 void LoadSettings() {
+    ThemeMode themeMode = ThemeMode::System;
+    if (PCWSTR themeStr = Wh_GetStringSetting(L"theme")) {
+        if (lstrcmpiW(themeStr, L"light") == 0) {
+            themeMode = ThemeMode::Light;
+        } else if (lstrcmpiW(themeStr, L"dark") == 0) {
+            themeMode = ThemeMode::Dark;
+        }
+        Wh_FreeStringSetting(themeStr);
+    }
+    g_settings.themeMode.store(static_cast<int>(themeMode));
+
+    int glassOpacity = ClampI(Wh_GetIntSetting(L"glassOpacity"), 0, 95);
+    g_settings.glassOpacity.store(glassOpacity);
+
     int durationMs = Wh_GetIntSetting(L"durationMs");
     if (durationMs < 200) durationMs = 200;
     g_settings.durationMs.store(durationMs);
@@ -204,6 +231,33 @@ void LoadSettings() {
     g_settings.offsetY.store(Wh_GetIntSetting(L"offsetY"));
     g_settings.showCapsLock.store(Wh_GetIntSetting(L"showCapsLock") != 0);
     g_settings.showOnTextFocus.store(Wh_GetIntSetting(L"showOnTextFocus") != 0);
+}
+
+bool IsSystemDarkTheme() {
+    DWORD lightTheme = 1;
+    DWORD dataSize = sizeof(lightTheme);
+    constexpr wchar_t kPersonalizeKey[] =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+    if (RegGetValueW(HKEY_CURRENT_USER, kPersonalizeKey, L"SystemUsesLightTheme",
+                     RRF_RT_REG_DWORD, nullptr, &lightTheme, &dataSize) == ERROR_SUCCESS) {
+        return lightTheme == 0;
+    }
+
+    dataSize = sizeof(lightTheme);
+    if (RegGetValueW(HKEY_CURRENT_USER, kPersonalizeKey, L"AppsUseLightTheme",
+                     RRF_RT_REG_DWORD, nullptr, &lightTheme, &dataSize) == ERROR_SUCCESS) {
+        return lightTheme == 0;
+    }
+
+    return false;
+}
+
+bool ResolveIsDarkTheme() {
+    ThemeMode mode = static_cast<ThemeMode>(g_settings.themeMode.load());
+    if (mode == ThemeMode::Dark) return true;
+    if (mode == ThemeMode::Light) return false;
+    return IsSystemDarkTheme();
 }
 
 std::wstring GetLangLabel(LANGID langId) {
@@ -419,9 +473,9 @@ bool EnsureBackdropCache(HMONITOR hMon, int pillX, int pillY, int pillW, int pil
         int dh = (capH + 1) / 2;
         size_t count = static_cast<size_t>(dw) * static_cast<size_t>(dh);
 
-        g_backdropCache.r.assign(count, 240.0f);
-        g_backdropCache.g.assign(count, 240.0f);
-        g_backdropCache.b.assign(count, 240.0f);
+        g_backdropCache.r.assign(count, 128.0f);
+        g_backdropCache.g.assign(count, 128.0f);
+        g_backdropCache.b.assign(count, 128.0f);
 
         // Downsample 2x with 2x2 box average
         for (int dy = 0; dy < dh; ++dy) {
@@ -478,6 +532,10 @@ bool EnsureBackdropCache(HMONITOR hMon, int pillX, int pillY, int pillW, int pil
 
 bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
     int fontSize = g_settings.fontSize.load();
+    bool isDark = ResolveIsDarkTheme();
+    float tintAlpha = static_cast<float>(ClampI(g_settings.glassOpacity.load(), 0, 95)) / 100.0f;
+    float shadowOpacity = isDark ? 0.34f : 0.20f;
+
     auto font = CreateOsdGdiplusFont(fontSize);
 
     bool showDot = (mode == BadgeMode::CapsOn || mode == BadgeMode::CapsOff || mode == BadgeMode::LanguageWithCaps);
@@ -621,7 +679,7 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
     float pillHx = static_cast<float>(pillW) * 0.5f;
     float pillHy = static_cast<float>(pillH) * 0.5f;
 
-    // 2. Render blurred soft drop shadow: box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25)
+    // 2. Render blurred soft drop shadow: box-shadow: 0 8px 32px
     int sw = (winW + 1) / 2;
     int sh = (winH + 1) / 2;
     std::vector<float> shadowMask(static_cast<size_t>(sw) * sh, 0.0f);
@@ -638,15 +696,20 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
     // 3-pass box blur radius 8 at 2x scale => Gaussian blur ~32px
     GaussianBlurChannel(shadowMask, shadowTmp, sw, sh, 8);
 
-    // 3. Composite shadow + frosted glass pill (blur + saturate(261%) + rgba(255,255,255,0.50) + subtle glass rim)
+    // Theme tint target RGB
+    const float tintR = isDark ? 20.0f : 255.0f;
+    const float tintG = isDark ? 22.0f : 255.0f;
+    const float tintB = isDark ? 30.0f : 255.0f;
+
+    // 3. Composite shadow + translucent frosted glass pill (blur + saturate(261%) + theme tint + specular rim)
     for (int y = 0; y < winH; ++y) {
         float fy = static_cast<float>(y) + 0.5f;
         float shadowSy = (fy - 1.0f) * 0.5f;
-        float relY = (fy - static_cast<float>(kShadowPadT)) / static_cast<float>(pillH);
+        float relY = ClampF((fy - static_cast<float>(kShadowPadT)) / static_cast<float>(pillH), 0.0f, 1.0f);
 
         for (int x = 0; x < winW; ++x) {
             float fx = static_cast<float>(x) + 0.5f;
-            float sa = SampleBilinear(shadowMask, sw, sh, (fx - 1.0f) * 0.5f, shadowSy) * kShadowOpacity;
+            float sa = SampleBilinear(shadowMask, sw, sh, (fx - 1.0f) * 0.5f, shadowSy) * shadowOpacity;
 
             float d = RoundedRectSdf(fx, fy, pillCx, pillCy, pillHx, pillHy, radius);
             float pa = ClampF(0.5f - d, 0.0f, 1.0f);
@@ -661,9 +724,9 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
             uint8_t outA = 0;
 
             if (pa > 0.0f) {
-                float br = 225.0f;
-                float bg = 228.0f;
-                float bb = 235.0f;
+                float br = isDark ? 28.0f : 232.0f;
+                float bg = isDark ? 30.0f : 235.0f;
+                float bb = isDark ? 38.0f : 242.0f;
 
                 if (g_backdropCache.valid) {
                     float bx = static_cast<float>(winX + x - g_backdropCache.screenX) * 0.5f;
@@ -673,22 +736,48 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
                     bb = SampleBilinear(g_backdropCache.b, g_backdropCache.downW, g_backdropCache.downH, bx, by);
                 }
 
-                // background: rgba(255, 255, 255, 0.50) over saturated blurred backdrop
-                float pr = br * (1.0f - kGlassWhiteAlpha) + 255.0f * kGlassWhiteAlpha;
-                float pg = bg * (1.0f - kGlassWhiteAlpha) + 255.0f * kGlassWhiteAlpha;
-                float pb = bb * (1.0f - kGlassWhiteAlpha) + 255.0f * kGlassWhiteAlpha;
+                // Translucent theme tint over blurred backdrop
+                float pr = br * (1.0f - tintAlpha) + tintR * tintAlpha;
+                float pg = bg * (1.0f - tintAlpha) + tintG * tintAlpha;
+                float pb = bb * (1.0f - tintAlpha) + tintB * tintAlpha;
 
-                // Subtle frosted-glass specular rim highlight (stronger on top edge)
-                if (d > -1.6f && d < 0.5f) {
-                    float rimProfile = 1.0f - ClampF(fabsf(d + 0.55f) / 1.05f, 0.0f, 1.0f);
-                    float topBias = ClampF(1.0f - relY, 0.0f, 1.0f);
-                    float rimStrength = rimProfile * (0.20f + 0.42f * topBias);
-                    pr = pr + (255.0f - pr) * rimStrength;
-                    pg = pg + (255.0f - pg) * rimStrength;
-                    pb = pb + (255.0f - pb) * rimStrength;
+                if (isDark) {
+                    // Subtle vertical glass sheen so dark glass still has a sleek surface on pure #000000
+                    float sheen = (1.0f - relY) * 0.05f;
+                    pr += (255.0f - pr) * sheen;
+                    pg += (255.0f - pg) * sheen;
+                    pb += (255.0f - pb) * sheen;
+
+                    // Crisp dark-mode glass specular rim
+                    if (d > -1.5f && d < 0.5f) {
+                        float rimProfile = 1.0f - ClampF(fabsf(d + 0.5f) / 1.0f, 0.0f, 1.0f);
+                        float topBias = 1.0f - relY;
+                        float rimStrength = rimProfile * (0.09f + 0.21f * topBias);
+                        pr += (255.0f - pr) * rimStrength;
+                        pg += (255.0f - pg) * rimStrength;
+                        pb += (255.0f - pb) * rimStrength;
+                    }
+                } else {
+                    // Light-mode inner specular rim + ultra-subtle outer contour so it stays defined on pure #FFFFFF
+                    if (d > -1.9f && d < 0.5f) {
+                        float innerRim = 1.0f - ClampF(fabsf(d + 0.85f) / 1.05f, 0.0f, 1.0f);
+                        float topBias = 1.0f - relY;
+                        float rimStrength = innerRim * (0.20f + 0.42f * topBias);
+                        pr += (255.0f - pr) * rimStrength;
+                        pg += (255.0f - pg) * rimStrength;
+                        pb += (255.0f - pb) * rimStrength;
+
+                        if (d > -0.6f) {
+                            float outerContour = 1.0f - ClampF(fabsf(d + 0.05f) / 0.55f, 0.0f, 1.0f);
+                            float darken = outerContour * 0.055f;
+                            pr *= (1.0f - darken);
+                            pg *= (1.0f - darken);
+                            pb *= (1.0f - darken);
+                        }
+                    }
                 }
 
-                // Porter-Duff source-over: glass pill over black drop shadow
+                // Porter-Duff source-over: glass pill over drop shadow
                 float finalA = pa + sa * (1.0f - pa);
                 outR = static_cast<uint8_t>(ClampI(static_cast<int>(pr * pa + 0.5f), 0, 255));
                 outG = static_cast<uint8_t>(ClampI(static_cast<int>(pg * pa + 0.5f), 0, 255));
@@ -719,12 +808,19 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
 
         if (showDot) {
             float dotY = pillCy - dotDiameter * 0.5f;
-            Gdiplus::Color dotColor = (mode == BadgeMode::CapsOff)
-                                          ? Gdiplus::Color(185, 130, 136, 148)
-                                          : Gdiplus::Color(245, 245, 148, 12);
+            Gdiplus::Color dotColor;
+            if (mode == BadgeMode::CapsOff) {
+                dotColor = isDark ? Gdiplus::Color(195, 148, 155, 170)
+                                  : Gdiplus::Color(190, 122, 128, 140);
+            } else {
+                dotColor = isDark ? Gdiplus::Color(250, 255, 184, 36)
+                                  : Gdiplus::Color(245, 240, 142, 10);
+            }
 
             if (mode == BadgeMode::CapsOn || mode == BadgeMode::LanguageWithCaps) {
-                Gdiplus::SolidBrush glowBrush(Gdiplus::Color(65, 245, 148, 12));
+                Gdiplus::Color glowColor = isDark ? Gdiplus::Color(80, 255, 184, 36)
+                                                  : Gdiplus::Color(68, 245, 148, 12);
+                Gdiplus::SolidBrush glowBrush(glowColor);
                 g.FillEllipse(&glowBrush, startX - 2.5f, dotY - 2.5f, dotDiameter + 5.0f, dotDiameter + 5.0f);
             }
 
@@ -737,9 +833,26 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
         float drawX = roundf(targetInkLeft - inkOffsetX);
         float drawY = roundf(targetInkTop - inkOffsetY);
 
-        Gdiplus::Color textColor = (mode == BadgeMode::CapsOff)
-                                       ? Gdiplus::Color(195, 72, 77, 88)
-                                       : Gdiplus::Color(235, 18, 20, 26);
+        // Subtle ambient glyph shadow/halo so transparent glass remains 100% readable on any background
+        Gdiplus::Color haloColor = isDark ? Gdiplus::Color(36, 0, 0, 0)
+                                          : Gdiplus::Color(42, 255, 255, 255);
+        Gdiplus::SolidBrush haloBrush(haloColor);
+        const float offsets[4][2] = {{-1.0f, 1.0f}, {1.0f, 1.0f}, {0.0f, 2.0f}, {0.0f, 1.0f}};
+        for (const auto& off : offsets) {
+            g.DrawString(text.c_str(), -1, font.get(),
+                         Gdiplus::PointF(drawX + off[0], drawY + off[1]), &fmt, &haloBrush);
+        }
+
+        Gdiplus::Color textColor;
+        if (isDark) {
+            textColor = (mode == BadgeMode::CapsOff)
+                            ? Gdiplus::Color(210, 190, 196, 210)
+                            : Gdiplus::Color(248, 255, 255, 255);
+        } else {
+            textColor = (mode == BadgeMode::CapsOff)
+                            ? Gdiplus::Color(205, 68, 74, 86)
+                            : Gdiplus::Color(240, 18, 20, 28);
+        }
 
         Gdiplus::SolidBrush textBrush(textColor);
         g.DrawString(text.c_str(), -1, font.get(), Gdiplus::PointF(drawX, drawY), &fmt, &textBrush);
@@ -1102,6 +1215,16 @@ void OnPollTick() {
 
 LRESULT CALLBACK OsdWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case kMsgPreviewOsd: {
+            LANGID langId = static_cast<LANGID>(g_lastLangId ? g_lastLangId : MAKELANGID(LANG_UKRAINIAN, SUBLANG_DEFAULT));
+            if (HWND fg = GetForegroundWindow(); fg && fg != hwnd) {
+                if (DWORD activeLang = GetActiveLangId(fg)) {
+                    langId = static_cast<LANGID>(activeLang);
+                }
+            }
+            ShowLanguageOsd(langId);
+            return 0;
+        }
         case WM_TIMER:
             if (wp == kTimerIdHide) {
                 KillTimer(hwnd, kTimerIdHide);
@@ -1250,4 +1373,7 @@ void Wh_ModUninit() {
 
 void Wh_ModSettingsChanged() {
     LoadSettings();
+    if (HWND hwndOsd = g_hwndOsd.load()) {
+        PostMessageW(hwndOsd, kMsgPreviewOsd, 0, 0);
+    }
 }
