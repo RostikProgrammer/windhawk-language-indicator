@@ -484,23 +484,70 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
     float dotDiameter = ClampF(static_cast<float>(fontSize) * 0.34f, 8.0f, 14.0f);
     float dotGap = showDot ? ClampF(static_cast<float>(fontSize) * 0.36f, 9.0f, 14.0f) : 0.0f;
 
-    // Measure text accurately using GDI+ GenericTypographic format
-    float textW = 64.0f;
-    float textH = static_cast<float>(fontSize);
+    // 1. Measure exact rendered ink pixel bounds on a scratch ARGB buffer so uppercase
+    //    labels (with zero descenders) are centered to the exact pixel both X and Y.
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces | Gdiplus::StringFormatFlagsNoWrap);
+
+    float roughW = static_cast<float>(fontSize) * static_cast<float>(text.size() + 2);
+    float roughH = static_cast<float>(fontSize) * 2.0f;
     {
         Gdiplus::Bitmap dummy(1, 1, PixelFormat32bppPARGB);
         Gdiplus::Graphics g(&dummy);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-        Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-        fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces | Gdiplus::StringFormatFlagsNoWrap);
         Gdiplus::RectF bounds;
         if (g.MeasureString(text.c_str(), -1, font.get(), Gdiplus::PointF(0.0f, 0.0f), &fmt, &bounds) == Gdiplus::Ok) {
-            textW = bounds.Width;
-            textH = bounds.Height;
+            roughW = bounds.Width;
+            roughH = bounds.Height;
         }
     }
 
-    float contentW = textW + (showDot ? (dotDiameter + dotGap) : 0.0f);
+    int scratchPad = 20;
+    int scratchW = static_cast<int>(ceilf(roughW)) + scratchPad * 2;
+    int scratchH = static_cast<int>(ceilf(roughH)) + scratchPad * 2;
+    if (scratchW < 64) scratchW = 64;
+    if (scratchH < 64) scratchH = 64;
+
+    float inkOffsetX = 0.0f;
+    float inkOffsetY = 0.0f;
+    float inkW = roughW;
+    float inkH = roughH;
+
+    {
+        std::vector<uint32_t> scratchBits(static_cast<size_t>(scratchW) * scratchH, 0);
+        Gdiplus::Bitmap scratchBmp(scratchW, scratchH, scratchW * 4, PixelFormat32bppPARGB,
+                                   reinterpret_cast<BYTE*>(scratchBits.data()));
+        Gdiplus::Graphics gs(&scratchBmp);
+        gs.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        gs.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
+        gs.DrawString(text.c_str(), -1, font.get(),
+                      Gdiplus::PointF(static_cast<float>(scratchPad), static_cast<float>(scratchPad)),
+                      &fmt, &whiteBrush);
+
+        int minX = scratchW, maxX = -1;
+        int minY = scratchH, maxY = -1;
+        for (int y = 0; y < scratchH; ++y) {
+            const uint32_t* row = scratchBits.data() + static_cast<size_t>(y) * scratchW;
+            for (int x = 0; x < scratchW; ++x) {
+                if ((row[x] >> 24) >= 16) {
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+        }
+
+        if (maxX >= minX && maxY >= minY) {
+            inkOffsetX = static_cast<float>(minX - scratchPad);
+            inkOffsetY = static_cast<float>(minY - scratchPad);
+            inkW = static_cast<float>(maxX - minX + 1);
+            inkH = static_cast<float>(maxY - minY + 1);
+        }
+    }
+
+    float contentW = inkW + (showDot ? (dotDiameter + dotGap) : 0.0f);
     int padX = static_cast<int>(fontSize * 1.15f);
     if (padX < 28) padX = 28;
     int pillW = static_cast<int>(ceilf(contentW)) + padX * 2;
@@ -574,7 +621,7 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
     float pillHx = static_cast<float>(pillW) * 0.5f;
     float pillHy = static_cast<float>(pillH) * 0.5f;
 
-    // 1. Render blurred soft drop shadow: box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25)
+    // 2. Render blurred soft drop shadow: box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25)
     int sw = (winW + 1) / 2;
     int sh = (winH + 1) / 2;
     std::vector<float> shadowMask(static_cast<size_t>(sw) * sh, 0.0f);
@@ -591,7 +638,7 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
     // 3-pass box blur radius 8 at 2x scale => Gaussian blur ~32px
     GaussianBlurChannel(shadowMask, shadowTmp, sw, sh, 8);
 
-    // 2. Composite shadow + frosted glass pill (blur + saturate(261%) + rgba(255,255,255,0.50) + subtle glass rim)
+    // 3. Composite shadow + frosted glass pill (blur + saturate(261%) + rgba(255,255,255,0.50) + subtle glass rim)
     for (int y = 0; y < winH; ++y) {
         float fy = static_cast<float>(y) + 0.5f;
         float shadowSy = (fy - 1.0f) * 0.5f;
@@ -659,7 +706,7 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
         }
     }
 
-    // 3. Draw crisp Nunito Bold (700) typography and optional Caps status dot with GDI+
+    // 4. Draw crisp Nunito Bold (700) typography and optional Caps status dot centered by exact ink bounds
     {
         Gdiplus::Bitmap bmp(winW, winH, winW * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_surface.bits));
         Gdiplus::Graphics g(&bmp);
@@ -668,7 +715,7 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
         g.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
 
         float startX = pillCx - contentW * 0.5f;
-        float textX = startX;
+        float targetInkLeft = startX;
 
         if (showDot) {
             float dotY = pillCy - dotDiameter * 0.5f;
@@ -683,18 +730,19 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
 
             Gdiplus::SolidBrush dotBrush(dotColor);
             g.FillEllipse(&dotBrush, startX, dotY, dotDiameter, dotDiameter);
-            textX = startX + dotDiameter + dotGap;
+            targetInkLeft = startX + dotDiameter + dotGap;
         }
+
+        float targetInkTop = pillCy - inkH * 0.5f;
+        float drawX = roundf(targetInkLeft - inkOffsetX);
+        float drawY = roundf(targetInkTop - inkOffsetY);
 
         Gdiplus::Color textColor = (mode == BadgeMode::CapsOff)
                                        ? Gdiplus::Color(195, 72, 77, 88)
                                        : Gdiplus::Color(235, 18, 20, 26);
 
         Gdiplus::SolidBrush textBrush(textColor);
-        Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-        fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces | Gdiplus::StringFormatFlagsNoWrap);
-        float textY = pillCy - textH * 0.5f + static_cast<float>(fontSize) * 0.03f;
-        g.DrawString(text.c_str(), -1, font.get(), Gdiplus::PointF(textX, textY), &fmt, &textBrush);
+        g.DrawString(text.c_str(), -1, font.get(), Gdiplus::PointF(drawX, drawY), &fmt, &textBrush);
     }
 
     return true;
