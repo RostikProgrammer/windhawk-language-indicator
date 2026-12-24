@@ -813,13 +813,13 @@ bool RenderOsdSurface(const std::wstring& text, BadgeMode mode) {
                 dotColor = isDark ? Gdiplus::Color(195, 148, 155, 170)
                                   : Gdiplus::Color(190, 122, 128, 140);
             } else {
-                dotColor = isDark ? Gdiplus::Color(250, 255, 184, 36)
-                                  : Gdiplus::Color(245, 240, 142, 10);
+                dotColor = isDark ? Gdiplus::Color(250, 255, 69, 58)
+                                  : Gdiplus::Color(245, 235, 48, 42);
             }
 
             if (mode == BadgeMode::CapsOn || mode == BadgeMode::LanguageWithCaps) {
-                Gdiplus::Color glowColor = isDark ? Gdiplus::Color(80, 255, 184, 36)
-                                                  : Gdiplus::Color(68, 245, 148, 12);
+                Gdiplus::Color glowColor = isDark ? Gdiplus::Color(82, 255, 69, 58)
+                                                  : Gdiplus::Color(70, 235, 48, 42);
                 Gdiplus::SolidBrush glowBrush(glowColor);
                 g.FillEllipse(&glowBrush, startX - 2.5f, dotY - 2.5f, dotDiameter + 5.0f, dotDiameter + 5.0f);
             }
